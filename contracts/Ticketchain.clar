@@ -19,6 +19,10 @@
 (define-constant ERR_BID_NOT_OWNED (err u117))
 (define-constant ERR_LISTING_NOT_ACTIVE (err u118))
 (define-constant ERR_INSUFFICIENT_BALANCE (err u119))
+(define-constant ERR_ATTENDANCE_ALREADY_RECORDED (err u120))
+(define-constant ERR_EVENT_NOT_STARTED (err u121))
+(define-constant ERR_INVALID_CHECK_IN_TIME (err u122))
+(define-constant ERR_ANALYTICS_NOT_AVAILABLE (err u123))
 
 (define-constant MARKETPLACE_FEE_RATE u25)
 
@@ -27,6 +31,8 @@
 (define-data-var next-listing-id uint u1)
 (define-data-var next-bid-id uint u1)
 (define-data-var marketplace-revenue uint u0)
+(define-data-var next-attendance-id uint u1)
+(define-data-var total-events-tracked uint u0)
 
 (define-map events
   uint
@@ -106,6 +112,63 @@
 (define-map listing-bids
   uint
   (list 20 uint)
+)
+
+(define-map attendance-records
+  uint
+  {
+    ticket-id: uint,
+    event-id: uint,
+    attendee: principal,
+    check-in-time: uint,
+    seat-number: uint,
+    entry-method: (string-ascii 20)
+  }
+)
+
+(define-map event-analytics
+  uint
+  {
+    event-id: uint,
+    total-attendance: uint,
+    attendance-rate: uint,
+    peak-check-in-time: uint,
+    average-check-in-time: uint,
+    no-show-count: uint,
+    early-arrival-count: uint,
+    last-updated: uint
+  }
+)
+
+(define-map ticket-attendance
+  uint
+  uint
+)
+
+(define-map event-attendance-list
+  uint
+  (list 1000 uint)
+)
+
+(define-map organizer-analytics
+  principal
+  {
+    total-events: uint,
+    total-tickets-sold: uint,
+    total-attendance: uint,
+    average-attendance-rate: uint,
+    revenue-generated: uint,
+    last-event-date: uint
+  }
+)
+
+(define-map seat-analytics
+  { event-id: uint, seat-number: uint }
+  {
+    occupied: bool,
+    check-in-time: uint,
+    attendee: principal
+  }
 )
 
 (define-public (create-event 
@@ -495,3 +558,255 @@
     current-highest
   )
 )
+
+(define-public (record-attendance (ticket-id uint) (entry-method (string-ascii 20)))
+  (let (
+    (ticket-data (unwrap! (map-get? tickets ticket-id) ERR_TICKET_NOT_FOUND))
+    (event-data (unwrap! (map-get? events (get event-id ticket-data)) ERR_EVENT_NOT_FOUND))
+    (attendance-id (var-get next-attendance-id))
+    (current-attendance-list (default-to (list) (map-get? event-attendance-list (get event-id ticket-data))))
+  )
+    (asserts! (is-eq (get owner ticket-data) tx-sender) ERR_TICKET_NOT_OWNED)
+    (asserts! (not (get used ticket-data)) ERR_TICKET_ALREADY_USED)
+    (asserts! (is-none (map-get? ticket-attendance ticket-id)) ERR_ATTENDANCE_ALREADY_RECORDED)
+    (asserts! (>= stacks-block-height (get date event-data)) ERR_EVENT_NOT_STARTED)
+    (asserts! (get active event-data) ERR_EVENT_ENDED)
+    
+    (map-set attendance-records attendance-id {
+      ticket-id: ticket-id,
+      event-id: (get event-id ticket-data),
+      attendee: tx-sender,
+      check-in-time: stacks-block-height,
+      seat-number: (get seat-number ticket-data),
+      entry-method: entry-method
+    })
+    
+    (map-set ticket-attendance ticket-id attendance-id)
+    (map-set tickets ticket-id (merge ticket-data { used: true }))
+    
+    (map-set seat-analytics 
+      { event-id: (get event-id ticket-data), seat-number: (get seat-number ticket-data) }
+      {
+        occupied: true,
+        check-in-time: stacks-block-height,
+        attendee: tx-sender
+      }
+    )
+    
+    (map-set event-attendance-list (get event-id ticket-data) 
+      (unwrap! (as-max-len? (append current-attendance-list attendance-id) u1000) ERR_NOT_AUTHORIZED))
+    
+    (unwrap-panic (update-event-analytics (get event-id ticket-data)))
+    (unwrap-panic (update-organizer-analytics (get organizer event-data) (get price event-data)))
+    
+    (var-set next-attendance-id (+ attendance-id u1))
+    (ok attendance-id)
+  )
+)
+
+(define-public (bulk-record-attendance (ticket-ids (list 50 uint)) (entry-method (string-ascii 20)))
+  (begin
+    (var-set total-events-tracked (+ (var-get total-events-tracked) u1))
+    (fold process-attendance-record ticket-ids (ok u0))
+  )
+)
+
+(define-private (process-attendance-record (ticket-id uint) (result (response uint uint)))
+  (match result
+    success (match (record-attendance ticket-id "bulk-scan")
+      attendance-result (ok (+ success u1))
+      error (ok success)
+    )
+    error (err error)
+  )
+)
+
+(define-public (generate-event-report (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+    (analytics-data (default-to 
+      { 
+        event-id: event-id, total-attendance: u0, attendance-rate: u0, 
+        peak-check-in-time: u0, average-check-in-time: u0, no-show-count: u0, 
+        early-arrival-count: u0, last-updated: u0 
+      } 
+      (map-get? event-analytics event-id)))
+  )
+    (asserts! (is-eq (get organizer event-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (unwrap-panic (update-event-analytics event-id))
+    (ok analytics-data)
+  )
+)
+
+(define-private (update-event-analytics (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+    (attendance-list (default-to (list) (map-get? event-attendance-list event-id)))
+    (total-sold (get sold event-data))
+    (total-attended (len attendance-list))
+    (attendance-rate (if (> total-sold u0) (/ (* total-attended u100) total-sold) u0))
+    (no-show-count (- total-sold total-attended))
+  )
+    (map-set event-analytics event-id {
+      event-id: event-id,
+      total-attendance: total-attended,
+      attendance-rate: attendance-rate,
+      peak-check-in-time: (get date event-data),
+      average-check-in-time: (get date event-data),
+      no-show-count: no-show-count,
+      early-arrival-count: u0,
+      last-updated: stacks-block-height
+    })
+    (ok true)
+  )
+)
+
+(define-private (update-organizer-analytics (organizer principal) (ticket-price uint))
+  (let (
+    (current-stats (default-to 
+      { 
+        total-events: u0, total-tickets-sold: u0, total-attendance: u0, 
+        average-attendance-rate: u0, revenue-generated: u0, last-event-date: u0 
+      } 
+      (map-get? organizer-analytics organizer)))
+    (new-total-events (+ (get total-events current-stats) u1))
+    (new-total-tickets (+ (get total-tickets-sold current-stats) u1))
+    (new-total-attendance (+ (get total-attendance current-stats) u1))
+    (new-revenue (+ (get revenue-generated current-stats) ticket-price))
+    (new-attendance-rate (if (> new-total-tickets u0) (/ (* new-total-attendance u100) new-total-tickets) u0))
+  )
+    (map-set organizer-analytics organizer {
+      total-events: new-total-events,
+      total-tickets-sold: new-total-tickets,
+      total-attendance: new-total-attendance,
+      average-attendance-rate: new-attendance-rate,
+      revenue-generated: new-revenue,
+      last-event-date: stacks-block-height
+    })
+    (ok true)
+  )
+)
+
+(define-public (get-attendance-insights (event-id uint))
+  (let (
+    (event-data (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND))
+    (analytics-data (unwrap! (map-get? event-analytics event-id) ERR_ANALYTICS_NOT_AVAILABLE))
+  )
+    (asserts! (is-eq (get organizer event-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (ok {
+      event-name: (get name event-data),
+      capacity: (get capacity event-data),
+      tickets-sold: (get sold event-data),
+      actual-attendance: (get total-attendance analytics-data),
+      attendance-rate: (get attendance-rate analytics-data),
+      no-shows: (get no-show-count analytics-data),
+      revenue-per-attendee: (if (> (get total-attendance analytics-data) u0) 
+                              (/ (* (get sold event-data) (get price event-data)) (get total-attendance analytics-data)) 
+                              u0)
+    })
+  )
+)
+
+(define-public (analyze-seat-utilization (event-id uint))
+  (let ((event-data (unwrap! (map-get? events event-id) ERR_EVENT_NOT_FOUND)))
+    (asserts! (is-eq (get organizer event-data) tx-sender) ERR_NOT_AUTHORIZED)
+    (ok (calculate-seat-metrics event-id (get capacity event-data)))
+  )
+)
+
+(define-private (calculate-seat-metrics (event-id uint) (capacity uint))
+  (let (
+    (total-attendance (default-to u0 (get total-attendance (map-get? event-analytics event-id))))
+    (utilization-rate (if (> capacity u0) (/ (* total-attendance u100) capacity) u0))
+  )
+    {
+      total-seats: capacity,
+      occupied-seats: total-attendance,
+      utilization-rate: utilization-rate,
+      empty-seats: (- capacity total-attendance)
+    }
+  )
+)
+
+(define-read-only (get-attendance-record (attendance-id uint))
+  (map-get? attendance-records attendance-id)
+)
+
+(define-read-only (get-event-analytics (event-id uint))
+  (map-get? event-analytics event-id)
+)
+
+(define-read-only (get-organizer-analytics (organizer principal))
+  (map-get? organizer-analytics organizer)
+)
+
+(define-read-only (get-seat-analytics (event-id uint) (seat-number uint))
+  (map-get? seat-analytics { event-id: event-id, seat-number: seat-number })
+)
+
+(define-read-only (get-ticket-attendance-status (ticket-id uint))
+  (map-get? ticket-attendance ticket-id)
+)
+
+(define-read-only (get-event-attendance-list (event-id uint))
+  (map-get? event-attendance-list event-id)
+)
+
+(define-read-only (get-next-attendance-id)
+  (var-get next-attendance-id)
+)
+
+(define-read-only (calculate-event-revenue (event-id uint))
+  (match (map-get? events event-id)
+    event-data (ok (* (get sold event-data) (get price event-data)))
+    ERR_EVENT_NOT_FOUND
+  )
+)
+
+(define-read-only (get-attendance-summary (event-id uint))
+  (match (map-get? events event-id)
+    event-data (match (map-get? event-analytics event-id)
+      analytics-data (ok {
+        tickets-sold: (get sold event-data),
+        actual-attendance: (get total-attendance analytics-data),
+        attendance-percentage: (get attendance-rate analytics-data),
+        no-shows: (get no-show-count analytics-data),
+        revenue-collected: (* (get sold event-data) (get price event-data)),
+        venue-capacity: (get capacity event-data)
+      })
+      ERR_ANALYTICS_NOT_AVAILABLE
+    )
+    ERR_EVENT_NOT_FOUND
+  )
+)
+
+(define-read-only (get-organizer-performance (organizer principal))
+  (match (map-get? organizer-analytics organizer)
+    analytics-data (ok {
+      events-organized: (get total-events analytics-data),
+      total-revenue: (get revenue-generated analytics-data),
+      average-attendance-rate: (get average-attendance-rate analytics-data),
+      total-tickets-sold: (get total-tickets-sold analytics-data),
+      total-attendees: (get total-attendance analytics-data)
+    })
+    ERR_ANALYTICS_NOT_AVAILABLE
+  )
+)
+
+(define-read-only (is-seat-occupied (event-id uint) (seat-number uint))
+  (match (map-get? seat-analytics { event-id: event-id, seat-number: seat-number })
+    seat-data (ok (get occupied seat-data))
+    (ok false)
+  )
+)
+
+(define-read-only (get-platform-analytics)
+  (ok {
+    total-events-tracked: (var-get total-events-tracked),
+    total-attendance-records: (var-get next-attendance-id),
+    marketplace-revenue: (var-get marketplace-revenue)
+  })
+)
+
+
+
