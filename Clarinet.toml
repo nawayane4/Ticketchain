@@ -9,6 +9,10 @@ requirements = []
 path = 'contracts/Ticketchain.clar'
 clarity_version = 3
 epoch = 3.1
+[contracts.event-rewards]
+path = 'contracts/event-rewards.clar'
+clarity_version = 3
+epoch = 3.1
 [repl.analysis]
 passes = ['check_checker']
 
